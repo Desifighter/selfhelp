@@ -68,6 +68,34 @@ fun SettingsScreen() {
                     Text(text = "• Foreground Monitoring Watchdog: Active", style = MaterialTheme.typography.bodyMedium)
                     Text(text = "• System Restart Handler: Active (Auto-Start on Boot)", style = MaterialTheme.typography.bodyMedium)
                     Text(text = "• Strict Unknown Domain Enforcement: Active", style = MaterialTheme.typography.bodyMedium)
+                    Text(text = "• Brave Search Blocking (DNS): Active", style = MaterialTheme.typography.bodyMedium)
+                    Text(text = "• SafeSearch DNS (Google, Bing, DDG, Yandex): Active", style = MaterialTheme.typography.bodyMedium)
+                    Text(text = "• Secure DNS (DoH) Bypass Prevention: Active", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(imageVector = Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "  Brave Search & SafeSearch Protection",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Brave Search (search.brave.com & imgs.search.brave.com) is blocked at the DNS level to prevent unfiltered adult images and GIFs. Google, Bing, DuckDuckGo, and Yandex are forced through strict SafeSearch DNS without using Accessibility permissions—keeping IRCTC and banking apps completely unaffected.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

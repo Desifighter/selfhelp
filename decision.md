@@ -84,5 +84,17 @@
 - **Decision:** Compare `System.currentTimeMillis()` against hardware monotonic uptime `SystemClock.elapsedRealtime()`. If wall-clock time regresses backwards (>60s) or jumps forward without corresponding hardware elapsed uptime, trigger a `TAMPER_DETECTED` event with `HIGH` severity and preserve the active restriction state.
 - **Consequences:** Neutralizes system clock bypasses while ensuring accurate usage tracking across device sleep and wake states.
 
+---
+
+### Decision ID: ADR-010
+**Title:** DNS-Only Brave Search Blocking, SafeSearch VIP Enforcement, and DoH Prevention
+- **Status:** Accepted
+- **Context:** Brave Search (`search.brave.com` / `imgs.search.brave.com`) serves explicit pornstar images and GIFs even under `forcesafe.search.brave.com`, while any `AccessibilityService` on Android triggers security lockouts in IRCTC Rail Connect (`cris.org.in.prs.ima`) and banking apps (consistent with commit `69e110e`).
+- **Decision:**
+  1. Block Brave Search domains (`search.brave.com`, `*.search.brave.com`, `search.brave.software`) completely in `DnsInterceptor` so Brave Browser cannot load Brave Search or its image/GIF CDN (`imgs.search.brave.com`).
+  2. Enforce strict SafeSearch VIP DNS redirection in `SupervisionVpnService` / `DnsInterceptor` for Google (`forcesafesearch.google.com`, including `images.google.*`), Bing (`strict.bing.com`), DuckDuckGo (`safe.duckduckgo.com`), and Yandex (`familysearch.yandex.com`), suppressing HTTPS/SVCB DNS hints and blocking IPv4/IPv6 DoH bypass endpoints (`dns.google`, `cloudflare-dns.com`, `doh.brave.com`, etc.).
+  3. Operate entirely at the local VPN DNS layer with zero `AccessibilityService` permissions.
+- **Consequences:** Eliminates unfiltered Brave Search pornstar/adult image & GIF results across Brave Browser while preserving 100% compatibility with IRCTC Rail Connect, banking, and enterprise apps.
+
 
 

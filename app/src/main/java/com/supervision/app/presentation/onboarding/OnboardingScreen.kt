@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
@@ -250,7 +252,11 @@ private fun PermissionsStep(
     onRequestOverlay: () -> Unit,
     onRequestBatteryOptimization: () -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+    ) {
         Text(
             text = "Required Permissions",
             style = MaterialTheme.typography.headlineMedium,
@@ -301,6 +307,8 @@ private fun PermissionsStep(
             icon = Icons.Default.Lock,
             onRequest = onRequestBatteryOptimization
         )
+
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 

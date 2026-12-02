@@ -110,8 +110,18 @@ class SupervisionVpnService : VpnService() {
             .addRoute("1.1.1.1", 32)
             .addRoute("1.0.0.1", 32)
             .addRoute("9.9.9.9", 32)
+            .addRoute("149.112.112.112", 32)
             .addRoute("208.67.222.222", 32)
             .addRoute("208.67.220.220", 32)
+            .addRoute("94.140.14.14", 32)
+            .addRoute("94.140.15.15", 32)
+            // Intercept IPv6 public DNS / DoH endpoints so 5G IPv6 networks cannot bypass filtering
+            .addRoute("2001:4860:4860::8888", 128)
+            .addRoute("2001:4860:4860::8844", 128)
+            .addRoute("2606:4700:4700::1111", 128)
+            .addRoute("2606:4700:4700::1001", 128)
+            .addRoute("2620:fe::fe", 128)
+            .addRoute("2620:fe::9", 128)
             .setMtu(VPN_MTU)
             .setBlocking(true)
 
@@ -336,15 +346,25 @@ class SupervisionVpnService : VpnService() {
             }
 
             // 1. High-speed In-Memory Cache (<0.1ms lookup)
-            val cacheKey = "$domainName:$qType"
+            val safeSearchTarget = dnsInterceptor.getSafeSearchTarget(domainName)
+            val cacheKey = if (safeSearchTarget != null) {
+                "safesearch:$safeSearchTarget:$qType"
+            } else {
+                "$domainName:$qType"
+            }
             val cached = dnsMemoryCache[cacheKey]
             if (cached != null && System.currentTimeMillis() - cached.timestamp < DNS_CACHE_TTL_MS) {
                 if (cached.isBlocked) {
                     return buildBlockedDnsResponse(packet, dnsPayload, qType)
                 } else if (cached.payload.size > 12) {
-                    val fastResponse = cached.payload.copyOf()
-                    fastResponse[0] = dnsPayload[0]
-                    fastResponse[1] = dnsPayload[1]
+                    val fastResponse = if (safeSearchTarget != null) {
+                        rebuildResponseForOriginalQuestion(dnsPayload, cached.payload)
+                    } else {
+                        cached.payload.copyOf().also {
+                            it[0] = dnsPayload[0]
+                            it[1] = dnsPayload[1]
+                        }
+                    }
                     return buildIpUdpPacket(packet, fastResponse, swapAddresses = true)
                 }
             }
@@ -357,7 +377,15 @@ class SupervisionVpnService : VpnService() {
                 return buildBlockedDnsResponse(packet, dnsPayload, qType)
             }
 
-            // 3. Forward to fast adult-filtering upstream resolvers (Cloudflare Families 1.1.1.3)
+            // 3. Enforce SafeSearch DNS CNAME/VIP redirection for supported search engines (Brave, Google, Bing, DDG)
+            if (safeSearchTarget != null) {
+                val safeResponse = resolveSafeSearchResponse(packet, dnsPayload, domainName, safeSearchTarget, qType)
+                if (safeResponse != null) {
+                    return safeResponse
+                }
+            }
+
+            // 4. Forward to fast adult-filtering upstream resolvers (Cloudflare Families 1.1.1.3)
             return forwardDnsAndBuildResponse(packet, dnsPayload, domainName, qType)
         } catch (e: Exception) {
             Timber.e(e, "Error processing DNS packet")
@@ -398,44 +426,211 @@ class SupervisionVpnService : VpnService() {
     private fun buildBlockedDnsResponse(originalPacket: ByteArray, dnsPayload: ByteArray, qType: Int = 1): ByteArray {
         val isAaaa = qType == 28
         val rdataLen = if (isAaaa) 16 else 4
-        val responsePayload = ByteArray(dnsPayload.size + 12 + rdataLen)
-        System.arraycopy(dnsPayload, 0, responsePayload, 0, dnsPayload.size)
+        val zeroIp = ByteArray(rdataLen)
+        val payload = buildSyntheticDnsResponsePayload(dnsPayload, qType, listOf(zeroIp))
+        return buildIpUdpPacket(originalPacket, payload, swapAddresses = true)
+    }
 
-        responsePayload[2] = (0x81).toByte()
-        responsePayload[3] = (0x80).toByte()
-
-        responsePayload[6] = 0
-        responsePayload[7] = 1
-
-        var answerOffset = dnsPayload.size
-        responsePayload[answerOffset++] = 0xC0.toByte()
-        responsePayload[answerOffset++] = 0x0C.toByte()
-
-        if (isAaaa) {
-            responsePayload[answerOffset++] = 0x00
-            responsePayload[answerOffset++] = 0x1C.toByte() // TYPE 28 (AAAA)
-        } else {
-            responsePayload[answerOffset++] = 0x00
-            responsePayload[answerOffset++] = 0x01.toByte() // TYPE 1 (A)
+    private fun resolveSafeSearchResponse(
+        originalPacket: ByteArray,
+        originalDnsPayload: ByteArray,
+        originalDomain: String,
+        safeSearchTarget: String,
+        qType: Int
+    ): ByteArray? {
+        val cacheKey = "safesearch:$safeSearchTarget:$qType"
+        // For HTTPS/SVCB (65) or other non-A/AAAA records, return NODATA so the browser uses our SafeSearch A/AAAA IPs
+        if (qType != 1 && qType != 28) {
+            val noDataPayload = buildSyntheticDnsResponsePayload(originalDnsPayload, qType, emptyList())
+            dnsMemoryCache[cacheKey] = CachedDnsRecord(noDataPayload, isBlocked = false)
+            return buildIpUdpPacket(originalPacket, noDataPayload, swapAddresses = true)
         }
 
-        responsePayload[answerOffset++] = 0x00
-        responsePayload[answerOffset++] = 0x01
+        val queryPayload = buildDnsQueryForHost(safeSearchTarget, qType)
+        for (serverIp in UPSTREAM_SERVERS) {
+            var socket: DatagramSocket? = null
+            try {
+                socket = DatagramSocket()
+                protect(socket)
+                socket.soTimeout = 1500
 
-        responsePayload[answerOffset++] = 0x00
-        responsePayload[answerOffset++] = 0x00
-        responsePayload[answerOffset++] = 0x01
-        responsePayload[answerOffset++] = 0x2C.toByte()
+                val upstreamDns = InetAddress.getByName(serverIp)
+                val request = DatagramPacket(queryPayload, queryPayload.size, upstreamDns, 53)
+                socket.send(request)
 
-        responsePayload[answerOffset++] = 0x00
-        responsePayload[answerOffset++] = rdataLen.toByte()
+                val responseBuffer = ByteArray(4096)
+                val response = DatagramPacket(responseBuffer, responseBuffer.size)
+                socket.receive(response)
 
-        for (i in 0 until rdataLen) {
+                val ips = extractRecordBytesFromDnsResponse(responseBuffer, response.length, qType)
+                val syntheticPayload = buildSyntheticDnsResponsePayload(originalDnsPayload, qType, ips)
+                Timber.i("SafeSearch enforced: $originalDomain -> $safeSearchTarget (qType=$qType, records=${ips.size})")
+                dnsMemoryCache[cacheKey] = CachedDnsRecord(syntheticPayload, isBlocked = false)
+                return buildIpUdpPacket(originalPacket, syntheticPayload, swapAddresses = true)
+            } catch (_: Exception) {
+                // Try next upstream resolver
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+            }
+        }
+        return null
+    }
+
+    private fun findQuestionEndOffset(dnsPayload: ByteArray): Int {
+        if (dnsPayload.size < 12) return dnsPayload.size
+        var offset = 12
+        while (offset < dnsPayload.size) {
+            val len = dnsPayload[offset].toInt() and 0xFF
+            if (len == 0) {
+                offset++
+                break
+            }
+            if ((len and 0xC0) == 0xC0) {
+                offset += 2
+                break
+            }
+            offset += 1 + len
+        }
+        return (offset + 4).coerceAtMost(dnsPayload.size)
+    }
+
+    private fun buildSyntheticDnsResponsePayload(
+        originalDnsPayload: ByteArray,
+        qType: Int,
+        answers: List<ByteArray>
+    ): ByteArray {
+        val questionEnd = findQuestionEndOffset(originalDnsPayload)
+        val rdataLen = if (qType == 28) 16 else 4
+        val perAnswerLen = 12 + rdataLen
+        val responsePayload = ByteArray(questionEnd + answers.size * perAnswerLen)
+        System.arraycopy(originalDnsPayload, 0, responsePayload, 0, questionEnd)
+
+        responsePayload[2] = (0x81).toByte() // QR=1, RD=1
+        responsePayload[3] = (0x80).toByte() // RA=1, RCODE=0
+        responsePayload[4] = 0x00
+        responsePayload[5] = 0x01 // QDCOUNT = 1
+        responsePayload[6] = ((answers.size shr 8) and 0xFF).toByte()
+        responsePayload[7] = (answers.size and 0xFF).toByte()
+        responsePayload[8] = 0x00
+        responsePayload[9] = 0x00 // NSCOUNT = 0
+        responsePayload[10] = 0x00
+        responsePayload[11] = 0x00 // ARCOUNT = 0
+
+        var answerOffset = questionEnd
+        for (ipBytes in answers) {
+            if (ipBytes.size != rdataLen) continue
+            responsePayload[answerOffset++] = 0xC0.toByte()
+            responsePayload[answerOffset++] = 0x0C.toByte()
             responsePayload[answerOffset++] = 0x00
+            responsePayload[answerOffset++] = (if (qType == 28) 0x1C else 0x01).toByte()
+            responsePayload[answerOffset++] = 0x00
+            responsePayload[answerOffset++] = 0x01
+            responsePayload[answerOffset++] = 0x00
+            responsePayload[answerOffset++] = 0x00
+            responsePayload[answerOffset++] = 0x01
+            responsePayload[answerOffset++] = 0x2C.toByte() // TTL 300s
+            responsePayload[answerOffset++] = 0x00
+            responsePayload[answerOffset++] = rdataLen.toByte()
+            System.arraycopy(ipBytes, 0, responsePayload, answerOffset, rdataLen)
+            answerOffset += rdataLen
         }
 
-        val finalPayload = responsePayload.copyOf(answerOffset)
-        return buildIpUdpPacket(originalPacket, finalPayload, swapAddresses = true)
+        return responsePayload.copyOf(answerOffset)
+    }
+
+    private fun rebuildResponseForOriginalQuestion(
+        originalDnsPayload: ByteArray,
+        cachedTemplatePayload: ByteArray
+    ): ByteArray {
+        val origQuestionEnd = findQuestionEndOffset(originalDnsPayload)
+        val cachedQuestionEnd = findQuestionEndOffset(cachedTemplatePayload)
+        val answerBytesLen = (cachedTemplatePayload.size - cachedQuestionEnd).coerceAtLeast(0)
+        val result = ByteArray(origQuestionEnd + answerBytesLen)
+        System.arraycopy(originalDnsPayload, 0, result, 0, origQuestionEnd)
+        System.arraycopy(cachedTemplatePayload, 2, result, 2, 10)
+        if (answerBytesLen > 0) {
+            System.arraycopy(cachedTemplatePayload, cachedQuestionEnd, result, origQuestionEnd, answerBytesLen)
+        }
+        return result
+    }
+
+    private fun buildDnsQueryForHost(host: String, qType: Int): ByteArray {
+        val parts = host.split('.').filter { it.isNotEmpty() }
+        var totalLen = 12 + 1 + 4
+        for (part in parts) {
+            totalLen += 1 + part.length
+        }
+        val query = ByteArray(totalLen)
+        query[0] = 0x2A
+        query[1] = 0x1B
+        query[2] = 0x01
+        query[3] = 0x00
+        query[4] = 0x00
+        query[5] = 0x01
+
+        var offset = 12
+        for (part in parts) {
+            val bytes = part.toByteArray(Charsets.US_ASCII)
+            query[offset++] = bytes.size.toByte()
+            System.arraycopy(bytes, 0, query, offset, bytes.size)
+            offset += bytes.size
+        }
+        query[offset++] = 0x00
+        query[offset++] = ((qType shr 8) and 0xFF).toByte()
+        query[offset++] = (qType and 0xFF).toByte()
+        query[offset++] = 0x00
+        query[offset] = 0x01
+        return query
+    }
+
+    private fun extractRecordBytesFromDnsResponse(response: ByteArray, length: Int, targetType: Int): List<ByteArray> {
+        val records = mutableListOf<ByteArray>()
+        try {
+            if (length < 12) return records
+            val qdCount = ((response[4].toInt() and 0xFF) shl 8) or (response[5].toInt() and 0xFF)
+            val anCount = ((response[6].toInt() and 0xFF) shl 8) or (response[7].toInt() and 0xFF)
+            if (anCount == 0) return records
+
+            var offset = 12
+            for (q in 0 until qdCount) {
+                while (offset < length) {
+                    val len = response[offset].toInt() and 0xFF
+                    if (len == 0) {
+                        offset += 5
+                        break
+                    }
+                    if ((len and 0xC0) == 0xC0) {
+                        offset += 6
+                        break
+                    }
+                    offset += 1 + len
+                }
+            }
+
+            val expectedRdLength = if (targetType == 28) 16 else 4
+            for (i in 0 until anCount) {
+                if (offset >= length) break
+                if ((response[offset].toInt() and 0xC0) == 0xC0) {
+                    offset += 2
+                } else {
+                    while (offset < length && response[offset].toInt() != 0) {
+                        offset += 1 + (response[offset].toInt() and 0xFF)
+                    }
+                    offset++
+                }
+                if (offset + 10 > length) break
+                val type = ((response[offset].toInt() and 0xFF) shl 8) or (response[offset + 1].toInt() and 0xFF)
+                offset += 8
+                val rdLength = ((response[offset].toInt() and 0xFF) shl 8) or (response[offset + 1].toInt() and 0xFF)
+                offset += 2
+                if (offset + rdLength > length) break
+                if (type == targetType && rdLength == expectedRdLength) {
+                    records.add(response.copyOfRange(offset, offset + rdLength))
+                }
+                offset += rdLength
+            }
+        } catch (_: Exception) {}
+        return records
     }
 
     private fun forwardDnsAndBuildResponse(

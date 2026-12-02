@@ -17,7 +17,8 @@ import javax.inject.Singleton
 data class BlockDecision(
     val blocked: Boolean,
     val reason: String,
-    val category: ClassificationCategory? = null
+    val category: ClassificationCategory? = null,
+    val recordInHistory: Boolean = true
 )
 
 @Singleton
@@ -33,18 +34,140 @@ class DnsInterceptor @Inject constructor(
 
     private var unknownDomainPolicy: UnknownDomainPolicy = UnknownDomainPolicy.BALANCED
 
+    companion object {
+        private val DOH_BYPASS_DOMAINS = setOf(
+            "dns.google",
+            "dns.google.com",
+            "cloudflare-dns.com",
+            "one.one.one.one",
+            "mozilla.cloudflare-dns.com",
+            "chrome.cloudflare-dns.com",
+            "security.cloudflare-dns.com",
+            "family.cloudflare-dns.com",
+            "dns.quad9.net",
+            "dns9.quad9.net",
+            "dns10.quad9.net",
+            "dns11.quad9.net",
+            "doh.opendns.com",
+            "dns.opendns.com",
+            "doh.familyshield.opendns.com",
+            "dns.adguard.com",
+            "dns.adguard-dns.com",
+            "dns.nextdns.io",
+            "doh.cleanbrowsing.org",
+            "doh.brave.com",
+            "dns.brave.com",
+            "dns.switch.ch",
+            "doh.libredns.gr",
+            "dns.mullvad.net",
+            "doh.mullvad.net"
+        )
+
+        private val BRAVE_SEARCH_DOMAINS = setOf(
+            "search.brave.com",
+            "search.brave.software"
+        )
+
+        private val SAFE_SEARCH_CNAME_MAP = mapOf(
+            // Google SafeSearch enforcement (Web & Images)
+            "google.com" to "forcesafesearch.google.com",
+            "www.google.com" to "forcesafesearch.google.com",
+            "images.google.com" to "forcesafesearch.google.com",
+            "encrypted.google.com" to "forcesafesearch.google.com",
+            "google.co.in" to "forcesafesearch.google.com",
+            "www.google.co.in" to "forcesafesearch.google.com",
+            "images.google.co.in" to "forcesafesearch.google.com",
+            "google.co.uk" to "forcesafesearch.google.com",
+            "www.google.co.uk" to "forcesafesearch.google.com",
+            "images.google.co.uk" to "forcesafesearch.google.com",
+            "google.ca" to "forcesafesearch.google.com",
+            "www.google.ca" to "forcesafesearch.google.com",
+            "google.com.au" to "forcesafesearch.google.com",
+            "www.google.com.au" to "forcesafesearch.google.com",
+            "google.de" to "forcesafesearch.google.com",
+            "www.google.de" to "forcesafesearch.google.com",
+            "google.fr" to "forcesafesearch.google.com",
+            "www.google.fr" to "forcesafesearch.google.com",
+            "google.co.jp" to "forcesafesearch.google.com",
+            "www.google.co.jp" to "forcesafesearch.google.com",
+            "google.com.br" to "forcesafesearch.google.com",
+            "www.google.com.br" to "forcesafesearch.google.com",
+            // Bing SafeSearch enforcement
+            "bing.com" to "strict.bing.com",
+            "www.bing.com" to "strict.bing.com",
+            "www2.bing.com" to "strict.bing.com",
+            "cn.bing.com" to "strict.bing.com",
+            // DuckDuckGo SafeSearch enforcement
+            "duckduckgo.com" to "safe.duckduckgo.com",
+            "www.duckduckgo.com" to "safe.duckduckgo.com",
+            "html.duckduckgo.com" to "safe.duckduckgo.com",
+            "lite.duckduckgo.com" to "safe.duckduckgo.com",
+            "start.duckduckgo.com" to "safe.duckduckgo.com",
+            // Yandex Family Search enforcement
+            "yandex.com" to "familysearch.yandex.com",
+            "www.yandex.com" to "familysearch.yandex.com",
+            "yandex.ru" to "familysearch.yandex.com",
+            "www.yandex.ru" to "familysearch.yandex.com",
+            "yandex.in" to "familysearch.yandex.com",
+            "ya.ru" to "familysearch.yandex.com"
+        )
+    }
+
     fun setUnknownDomainPolicy(policy: UnknownDomainPolicy) {
         this.unknownDomainPolicy = policy
         Timber.d("Unknown domain policy set to: $policy")
     }
 
+    /**
+     * Returns the official SafeSearch enforcement hostname if [domain] is a supported
+     * search engine (e.g. www.google.com -> forcesafesearch.google.com), or null otherwise.
+     */
+    fun getSafeSearchTarget(domain: String): String? {
+        val cleaned = domain.lowercase().trim().trimEnd('.')
+        return SAFE_SEARCH_CNAME_MAP[cleaned]
+    }
+
+    fun isBraveSearchDomain(domain: String): Boolean {
+        val cleaned = domain.lowercase().trim().trimEnd('.')
+        return BRAVE_SEARCH_DOMAINS.any { cleaned == it || cleaned.endsWith(".$it") }
+    }
+
+    fun isDohBypassDomain(domain: String): Boolean {
+        val cleaned = domain.lowercase().trim().trimEnd('.').removePrefix("www.")
+        if (cleaned in DOH_BYPASS_DOMAINS) return true
+        return DOH_BYPASS_DOMAINS.any { cleaned.endsWith(".$it") }
+    }
+
     suspend fun shouldBlock(domain: String): BlockDecision {
-        val normalized = normalizeDomain(domain)
+        val cleaned = domain.lowercase().trim().trimEnd('.')
+
+        // 0. Block DNS-over-HTTPS / DNS-over-TLS endpoints so browsers cannot bypass VPN DNS filtering
+        if (isDohBypassDomain(cleaned)) {
+            return BlockDecision(
+                blocked = true,
+                reason = "DoH bypass prevention",
+                category = ClassificationCategory.OTHER_ADULT_MATERIAL,
+                recordInHistory = false
+            )
+        }
+
+        // 0b. Block Brave Search Engine completely (prevents unfiltered pornstar image/GIF results)
+        if (isBraveSearchDomain(cleaned)) {
+            val decision = BlockDecision(
+                blocked = true,
+                reason = "Brave Search: Blocked (unfiltered image/GIF engine)",
+                category = ClassificationCategory.OTHER_ADULT_MATERIAL
+            )
+            recordBlock(cleaned, decision)
+            return decision
+        }
+
+        val normalized = normalizeDomain(cleaned)
 
         // 1. Social media check with combined usage accounting (Instagram, X, Reddit)
         val socialDecision = checkSocialMediaLimits(normalized)
         if (socialDecision != null) {
-            if (socialDecision.blocked) {
+            if (socialDecision.blocked && socialDecision.recordInHistory) {
                 recordBlock(normalized, socialDecision)
             }
             return socialDecision
@@ -52,7 +175,7 @@ class DnsInterceptor @Inject constructor(
 
         // 2. In-memory cache for fast lookups
         blockCache[normalized]?.let { cached ->
-            if (cached.blocked) {
+            if (cached.blocked && cached.recordInHistory) {
                 recordBlock(normalized, cached)
             }
             return cached

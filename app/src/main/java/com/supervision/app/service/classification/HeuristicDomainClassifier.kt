@@ -47,7 +47,6 @@ class HeuristicDomainClassifier @Inject constructor() {
         "cloudflare.com", "amazonaws.com", "akamai.net",
         "googleapis.com", "gstatic.com", "googleusercontent.com",
         "fbcdn.net", "cdninstagram.com", "twimg.com",
-        "cloudflare-dns.com", "one.one.one.one", "dns.google",
         "firebase.google.com", "fcm.googleapis.com", "push.apple.com",
 
         // Speed Test & Streaming

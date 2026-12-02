@@ -39,7 +39,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,12 +63,16 @@ fun DashboardScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
-    val canDrawOverlays = remember(context) { Settings.canDrawOverlays(context) }
-    val isIgnoringBatteryOptimizations = remember(context) {
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumeTick++
+    }
+    val canDrawOverlays = remember(context, resumeTick) { Settings.canDrawOverlays(context) }
+    val isIgnoringBatteryOptimizations = remember(context, resumeTick) {
         val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
         pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
     }
-    val isDeviceAdminActive = remember(context) {
+    val isDeviceAdminActive = remember(context, resumeTick) {
         val dpm = context.getSystemService(android.content.Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
         val adminComponent = android.content.ComponentName(context, com.supervision.app.service.admin.SupervisionDeviceAdminReceiver::class.java)
         dpm?.isAdminActive(adminComponent) ?: false

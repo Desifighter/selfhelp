@@ -219,16 +219,16 @@ fun DashboardScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Motorola Background Apps: Always Allow",
+                                text = "Motorola Background Apps: Set 'Always allow'",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Configured in Motorola Battery Care. Tap to review 'Always allow' status.",
+                                text = "Required after install/update: Motorola Battery Care stops Supervision every ~2 hours if left on 'Smart use'. Tap to set 'Always allow'.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
                             )
                         }
                     }

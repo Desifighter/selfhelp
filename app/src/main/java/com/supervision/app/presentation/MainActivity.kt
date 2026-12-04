@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import com.supervision.app.data.repository.ProtectionPlanRepository
 import com.supervision.app.presentation.navigation.AppNavGraph
@@ -24,6 +25,7 @@ import com.supervision.app.service.monitoring.UsageMonitoringService
 import com.supervision.app.service.vpn.SupervisionVpnService
 import com.supervision.app.service.watchdog.WatchdogAlarmReceiver
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -32,6 +34,20 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var protectionPlanRepository: ProtectionPlanRepository
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch {
+            try {
+                val activePlan = protectionPlanRepository.getActivePlan()
+                if (activePlan != null && activePlan.isActive && !activePlan.isExpired) {
+                    startServicesIfPermitted()
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "Failed to verify services on resume")
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -373,6 +373,7 @@ class SupervisionVpnService : VpnService() {
             val result = dnsInterceptor.shouldBlock(domainName)
             if (result.blocked) {
                 Timber.i("Blocking DNS for: $domainName (reason: ${result.reason})")
+                pruneDnsCacheIfNeeded()
                 dnsMemoryCache[cacheKey] = CachedDnsRecord(byteArrayOf(), isBlocked = true)
                 return buildBlockedDnsResponse(packet, dnsPayload, qType)
             }
@@ -390,6 +391,21 @@ class SupervisionVpnService : VpnService() {
         } catch (e: Exception) {
             Timber.e(e, "Error processing DNS packet")
             return null
+        }
+    }
+
+    private fun pruneDnsCacheIfNeeded() {
+        if (dnsMemoryCache.size <= 1500) return
+        val cutoff = System.currentTimeMillis() - DNS_CACHE_TTL_MS
+        val iterator = dnsMemoryCache.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value.timestamp < cutoff) {
+                iterator.remove()
+            }
+        }
+        if (dnsMemoryCache.size > 1500) {
+            dnsMemoryCache.clear()
         }
     }
 

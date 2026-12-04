@@ -53,6 +53,9 @@ class UsageMonitoringService : Service() {
     private var lastForegroundApp: String? = null
     private var lastDailyUsageSyncTime = 0L
     private var lastEventQueryTime = 0L
+    private var lastUsageStatsQueryTime = 0L
+    private var lastBackgroundSweepTime = 0L
+    private var cachedBlockedPackages: List<String> = emptyList()
     private val activeResumedPackages = ConcurrentHashMap<String, Long>()
     private val appNameCache = ConcurrentHashMap<String, String>()
     private val dailyUsageMinutesCache = ConcurrentHashMap<String, Int>()
@@ -62,6 +65,7 @@ class UsageMonitoringService : Service() {
         const val ACTION_STOP = "com.supervision.app.MONITORING_STOP"
         private const val NOTIFICATION_ID = 2
         private const val CHECK_INTERVAL_MS = 1000L
+        private const val SCREEN_OFF_CHECK_INTERVAL_MS = 10_000L
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -124,13 +128,23 @@ class UsageMonitoringService : Service() {
         // Initial sync of usage metrics
         syncDailyUsageStats(usageStatsManager, LocalDate.now(), System.currentTimeMillis())
 
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         while (isRunning) {
-            try {
-                processUsageAndEnforce(usageStatsManager)
-            } catch (e: Exception) {
-                Timber.e(e, "Error in monitoring loop")
+            val isInteractive = powerManager?.isInteractive != false
+            if (isInteractive) {
+                try {
+                    processUsageAndEnforce(usageStatsManager)
+                } catch (e: Exception) {
+                    Timber.e(e, "Error in monitoring loop")
+                }
+                delay(CHECK_INTERVAL_MS)
+            } else {
+                // Avoid waking the CPU every second while the screen is off overnight
+                if (blockingOverlayManager.isShowing()) {
+                    blockingOverlayManager.dismissOverlay()
+                }
+                delay(SCREEN_OFF_CHECK_INTERVAL_MS)
             }
-            delay(CHECK_INTERVAL_MS)
         }
     }
 
@@ -184,21 +198,24 @@ class UsageMonitoringService : Service() {
             }
         }
 
-        // 2b. Query UsageStats for recent activity (catches Freeform / Floating windows)
-        try {
-            val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_BEST, now - 30_000L, now)
-            for (stat in stats) {
-                val pkg = stat.packageName ?: continue
-                if (pkg != packageName && !blockingOverlayManager.isDismissCooldownActive(pkg)) {
-                    val isRecentlyVisible = (now - stat.lastTimeVisible) < 8_000L
-                    val isRecentlyUsed = (now - stat.lastTimeUsed) < 8_000L
-                    if (isRecentlyVisible || isRecentlyUsed) {
-                        visiblePackages.add(pkg)
+        // 2b. Query UsageStats periodically (every 5s) to catch Freeform / Floating windows without 1s CPU churn
+        if (now - lastUsageStatsQueryTime >= 5_000L || visiblePackages.isEmpty()) {
+            lastUsageStatsQueryTime = now
+            try {
+                val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_BEST, now - 30_000L, now)
+                for (stat in stats) {
+                    val pkg = stat.packageName ?: continue
+                    if (pkg != packageName && !blockingOverlayManager.isDismissCooldownActive(pkg)) {
+                        val isRecentlyVisible = (now - stat.lastTimeVisible) < 8_000L
+                        val isRecentlyUsed = (now - stat.lastTimeUsed) < 8_000L
+                        if (isRecentlyVisible || isRecentlyUsed) {
+                            visiblePackages.add(pkg)
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                Timber.e(e, "Error querying usage stats for visible packages")
             }
-        } catch (e: Exception) {
-            Timber.e(e, "Error querying usage stats for visible packages")
         }
 
         // Fallback: If no visible packages detected from events or stats, use last known foreground app if not in cooldown
@@ -258,16 +275,18 @@ class UsageMonitoringService : Service() {
             blockingOverlayManager.dismissOverlay()
         }
 
-        // 5. Proactively terminate background processes of completely blocked apps
-        try {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-            val blockedApps = appRestrictionRepository.getBlockedApps()
-            for (blocked in blockedApps) {
-                if (!blocked.isEssential) {
-                    am?.killBackgroundProcesses(blocked.packageName)
+        // 5. Periodically sweep background processes of completely blocked apps (every 30s instead of every 1s)
+        if (now - lastBackgroundSweepTime >= 30_000L) {
+            lastBackgroundSweepTime = now
+            try {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val blockedApps = appRestrictionRepository.getBlockedApps()
+                cachedBlockedPackages = blockedApps.filter { !it.isEssential }.map { it.packageName }
+                for (pkg in cachedBlockedPackages) {
+                    am?.killBackgroundProcesses(pkg)
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
     }
 
     private suspend fun syncDailyUsageStats(usageStatsManager: UsageStatsManager, today: LocalDate, now: Long) {
